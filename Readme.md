@@ -178,47 +178,14 @@ dish was actually taught.
 
 ## Technology Stack
 
-The following table describes the intended project architecture. Update
-the status column to reflect what is actually integrated in the current
-repository.
+| Layer | Technology |
+| :--- | :--- |
+| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS v4, Lucide Icons |
+| **Hosting** | **Netlify** (static frontend deployment) |
+| **Local Persistence** | Browser `localStorage` with quota-safe fallback |
+| **Backend (Optional)** | Express + Node.js (`server.ts`) with `@google/genai` for video analysis, transcription & cooking photo checks |
+| **Cloud Storage (Optional)** | AWS SAM (`aws/template.yaml`) — S3, DynamoDB, API Gateway HTTP API & Lambda |
 
-  -----------------------------------------------------------------------
-  Layer                   Technology              Purpose
-  ----------------------- ----------------------- -----------------------
-  Frontend                React, TypeScript       User interface
-
-  Styling                 Tailwind CSS            Responsive visual
-                                                  design
-
-  AI analysis             Gemini multimodal API   Analyze supported
-                                                  video, image, and text
-                                                  inputs
-
-  Backend                 AWS Lambda              Serverless application
-                                                  logic
-
-  API                     Amazon API Gateway      Backend HTTP endpoints
-
-  Media storage           Amazon S3               Store uploaded video
-                                                  and audio privately
-
-  Metadata                Amazon DynamoDB         Store recipes,
-                                                  transcripts, and
-                                                  timestamps
-
-  Hosting                 Netlify (current live   Host the current
-                          demo)                   website
-
-  Optional AWS hosting    AWS Amplify Hosting     Possible future
-                                                  frontend hosting
-
-  Agent orchestration     Strands Agents          Coordinate multi-step
-                          (optional)              AI workflows
-  -----------------------------------------------------------------------
-
-> **Implementation note:** Listing a technology here does not mean it is
-> already connected or deployed. Keep the README accurate by marking
-> integrations as implemented, in progress, or planned.
 
 ## Architecture
 

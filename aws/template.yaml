@@ -1,0 +1,273 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Dadi Voice Memory — Cost-conscious serverless MVP architecture.
+  Prioritizes Free Tier–eligible services: Amazon S3, DynamoDB On-Demand,
+  AWS Lambda (ARM64), API Gateway HTTP API, and Strands Agents.
+  NO EC2, NO NAT Gateway, NO RDS, NO always-on servers.
+  IMPORTANT: Verify account-specific Free Tier eligibility, quotas, and pricing
+  before running `sam deploy`. Nothing is deployed automatically.
+
+Parameters:
+  AllowedOrigin:
+    Type: String
+    Default: "http://localhost:3000"
+    Description: Exact frontend origin for CORS (e.g. your AWS Amplify URL).
+  MaxUploadBytes:
+    Type: Number
+    Default: 26214400
+    Description: Hard MVP upload limit in bytes (25 MB default) to minimize S3 and processing costs.
+  EnvironmentName:
+    Type: String
+    Default: "mvp"
+    AllowedValues: ["mvp", "prod"]
+
+Globals:
+  Function:
+    Architectures:
+      - arm64 # Graviton2: lower cost per GB-second than x86_64
+    MemorySize: 256
+    Timeout: 20
+    Tracing: PassThrough # Avoid X-Ray sampling charges by default
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref MemoriesTable
+        BUCKET_NAME: !Ref MediaBucket
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+        MAX_UPLOAD_BYTES: !Ref MaxUploadBytes
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Amazon S3 — Private media storage with lifecycle cleanup (no duplicates)
+  # ---------------------------------------------------------------------------
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Suspended # Avoid duplicate version storage charges during MVP
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - !Ref AllowedOrigin
+            AllowedMethods: ["PUT", "GET", "HEAD"]
+            AllowedHeaders: ["content-type", "x-amz-checksum-sha256"]
+            MaxAge: 300
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: ExpireTempKeyframes
+            Status: Enabled
+            Prefix: "tmp/"
+            ExpirationInDays: 7
+
+  # ---------------------------------------------------------------------------
+  # 2. Amazon DynamoDB — Single-table On-Demand (zero idle hourly spend)
+  # ---------------------------------------------------------------------------
+  MemoriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: contentHash
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: ContentHashIndex
+          KeySchema:
+            - AttributeName: PK
+              KeyType: HASH
+            - AttributeName: contentHash
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY # Prevent duplicate media & minimize storage
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false # Keep disabled for MVP to avoid extra cost
+
+  # ---------------------------------------------------------------------------
+  # 3. Amazon API Gateway HTTP API (cheaper than REST API) with throttling caps
+  # ---------------------------------------------------------------------------
+  DadiHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"]
+        AllowHeaders: ["content-type", "authorization"]
+        MaxAge: 300
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+
+  # ---------------------------------------------------------------------------
+  # 4. Lambda: Presigned Upload/Download URLs (no bytes routed through Lambda)
+  # ---------------------------------------------------------------------------
+  PresignUploadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: nodejs20.x
+      CodeUri: lambdas/presign_upload/
+      Handler: index.handler
+      Timeout: 10
+      ReservedConcurrentExecutions: 5 # Safety cap against runaway calls
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+                - s3:HeadObject
+              Resource: !Sub "${MediaBucket.Arn}/memories/*"
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !Sub "${MemoriesTable.Arn}/index/ContentHashIndex"
+      Events:
+        PresignRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DadiHttpApi
+            Path: /uploads/presign
+            Method: POST
+        DownloadRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DadiHttpApi
+            Path: /media/sign-get
+            Method: POST
+
+  PresignLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${PresignUploadFunction}"
+      RetentionInDays: 7
+
+  # ---------------------------------------------------------------------------
+  # 5. Lambda: Single-Table Memories CRUD + S3 Orphan Cleanup on Delete
+  # ---------------------------------------------------------------------------
+  MemoriesApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: nodejs20.x
+      CodeUri: lambdas/memories_api/
+      Handler: index.handler
+      Timeout: 15
+      ReservedConcurrentExecutions: 5
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MemoriesTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:DeleteObject
+              Resource: !Sub "${MediaBucket.Arn}/memories/*"
+      Events:
+        ListMemories:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DadiHttpApi
+            Path: /memories
+            Method: GET
+        CreateMemory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DadiHttpApi
+            Path: /memories
+            Method: POST
+        UpdateMemory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DadiHttpApi
+            Path: /memories/{id}
+            Method: PATCH
+        DeleteMemory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DadiHttpApi
+            Path: /memories/{id}
+            Method: DELETE
+
+  MemoriesLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${MemoriesApiFunction}"
+      RetentionInDays: 7
+
+  # ---------------------------------------------------------------------------
+  # 6. Lambda: Strands Agents Lightweight Multimodal Orchestrator (Python 3.12)
+  #    Coordinates speech-to-stage alignment without Step Functions / EC2 / ECS.
+  # ---------------------------------------------------------------------------
+  AnalyzeOrchestratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: python3.12
+      CodeUri: lambdas/analyze_orchestrator/
+      Handler: handler.lambda_handler
+      MemorySize: 512
+      Timeout: 60
+      ReservedConcurrentExecutions: 3
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${MediaBucket.Arn}/memories/*"
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:GetItem
+              Resource: !GetAtt MemoriesTable.Arn
+      Environment:
+        Variables:
+          MAX_FRAMES: "6"
+          MAX_DURATION_SEC: "120"
+      Events:
+        AnalyzeRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DadiHttpApi
+            Path: /memories/analyze
+            Method: POST
+
+  AnalyzeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AnalyzeOrchestratorFunction}"
+      RetentionInDays: 7
+
+Outputs:
+  HttpApiUrl:
+    Description: API Gateway HTTP API base URL (set as AWS_API_GATEWAY_URL in server env)
+    Value: !Sub "https://${DadiHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  MediaBucketName:
+    Description: Private S3 bucket storing original family media
+    Value: !Ref MediaBucket
+  MemoriesTableName:
+    Description: DynamoDB single-table storing recipe metadata and transcripts
+    Value: !Ref MemoriesTable

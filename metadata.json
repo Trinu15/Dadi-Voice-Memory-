@@ -1,0 +1,11 @@
+{
+  "name": "Remix Dadi Voice Memory",
+  "description": "Don\u0027t just save her recipe. Save the way she tells it. Transform family cooking videos into structured heirloom recipes while preserving your grandmother\u0027s original voice, cooking wisdom, and memories.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
